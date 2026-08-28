@@ -20,6 +20,14 @@
       "keywords": ["cxs", "codex"],
       "icon": "codex-icon.png",
       "mode": "view"
+    },
+    {
+      "name": "claude-sessions",
+      "title": "Claude Code Sessions",
+      "description": "List Claude Code sessions grouped by project directory, resume them in Ghostty, and delete their local storage",
+      "keywords": ["cls", "claude"],
+      "icon": "claude-icon.png",
+      "mode": "view"
     }
   ],
   "preferences": [
