@@ -12,6 +12,14 @@
       "description": "List opencode sessions grouped by project directory and resume them in Ghostty",
       "keywords": ["ocs", "opencode"],
       "mode": "view"
+    },
+    {
+      "name": "codex-sessions",
+      "title": "Codex Sessions",
+      "description": "List Codex sessions grouped by project directory, resume them in Ghostty, and delete their local storage",
+      "keywords": ["cxs", "codex"],
+      "icon": "codex-icon.png",
+      "mode": "view"
     }
   ],
   "preferences": [
@@ -19,8 +27,8 @@
       "name": "maxCount",
       "type": "textfield",
       "required": false,
-      "title": "Max Sessions",
-      "description": "Maximum number of most-recent sessions to load.",
+      "title": "Max Sessions Per Project",
+      "description": "Maximum number of most-recent sessions shown within each project.",
       "default": "100"
     },
     {

@@ -1,20 +1,36 @@
-import { Action, ActionPanel, Icon, List } from "@raycast/api";
-import { useEffect, useState } from "react";
-import type { Project } from "../lib/git";
 import {
-  exportSession,
-  readSessionDiff,
-  type ExportData,
-  type FileDiff,
-} from "../lib/opencode";
+  Action,
+  ActionPanel,
+  getPreferenceValues,
+  Icon,
+  List,
+} from "@raycast/api";
+import { useEffect, useState } from "react";
+import type { SessionBackend } from "../lib/backend";
+import type { Project } from "../lib/git";
+import type { ExportData, FileDiff } from "../lib/opencode";
 import { renderSessionFlow } from "../lib/render";
 import { SessionActions } from "./session-actions";
 import { SessionDetail } from "./session-detail";
 import { useViewOpts } from "./view-toggles";
 
-export function SessionsList({ project }: { project: Project }) {
+type Prefs = { maxCount?: string };
+
+export function SessionsList({
+  project,
+  backend,
+}: {
+  project: Project;
+  backend: SessionBackend;
+}) {
   const { opts, toggleActions } = useViewOpts();
-  const [sessions, setSessions] = useState(project.sessions);
+  const { maxCount } = getPreferenceValues<Prefs>();
+  const max = Number.parseInt(maxCount?.trim() || "100", 10);
+  const [sessions, setSessions] = useState(() =>
+    Number.isFinite(max) && max > 0
+      ? project.sessions.slice(0, max)
+      : project.sessions,
+  );
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [exportCache, setExportCache] = useState<Record<string, ExportData>>(
     {},
@@ -26,7 +42,9 @@ export function SessionsList({ project }: { project: Project }) {
   useEffect(() => {
     let cancelled = false;
     Promise.all(
-      sessions.map(async (s) => [s.id, await readSessionDiff(s.id)] as const),
+      sessions.map(
+        async (s) => [s.id, await backend.readSessionDiff(s.id)] as const,
+      ),
     ).then((pairs) => {
       if (cancelled) return;
       const map: Record<string, FileDiff[]> = {};
@@ -36,14 +54,15 @@ export function SessionsList({ project }: { project: Project }) {
     return () => {
       cancelled = true;
     };
-  }, [sessions]);
+  }, [sessions, backend]);
 
   // Lazily export the selected session's transcript.
   useEffect(() => {
     if (!selectedId || exportCache[selectedId] || errorCache[selectedId])
       return;
     let cancelled = false;
-    exportSession(selectedId)
+    backend
+      .exportSession(selectedId)
       .then((e) => {
         if (!cancelled) setExportCache((p) => ({ ...p, [selectedId]: e }));
       })
@@ -57,7 +76,7 @@ export function SessionsList({ project }: { project: Project }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedId, exportCache, errorCache]);
+  }, [selectedId, exportCache, errorCache, backend]);
 
   function markdown(id: string): string {
     if (errorCache[id])
@@ -106,15 +125,15 @@ export function SessionsList({ project }: { project: Project }) {
             }
             actions={
               <ActionPanel>
-                <SessionActions
-                  session={s}
-                  onDeleted={() => handleDeleted(s.id)}
-                />
                 <Action.Push
                   title="Open Full Transcript"
                   icon={Icon.Maximize}
-                  shortcut={{ modifiers: ["cmd"], key: "return" }}
-                  target={<SessionDetail session={s} />}
+                  target={<SessionDetail session={s} backend={backend} />}
+                />
+                <SessionActions
+                  session={s}
+                  backend={backend}
+                  onDeleted={() => handleDeleted(s.id)}
                 />
                 {toggleActions}
               </ActionPanel>

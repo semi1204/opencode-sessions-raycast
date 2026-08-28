@@ -1,14 +1,21 @@
 import { ActionPanel, Detail, useNavigation } from "@raycast/api";
+import type { SessionBackend } from "../lib/backend";
 import type { Session } from "../lib/opencode";
 import { renderSessionFlow } from "../lib/render";
 import { useSession } from "../lib/use-session";
 import { SessionActions } from "./session-actions";
 import { useViewOpts } from "./view-toggles";
 
-export function SessionDetail({ session }: { session: Session }) {
+export function SessionDetail({
+  session,
+  backend,
+}: {
+  session: Session;
+  backend: SessionBackend;
+}) {
   const { pop } = useNavigation();
   const { opts, toggleActions } = useViewOpts();
-  const { data, diff, isLoading, error } = useSession(session.id);
+  const { data, diff, isLoading, error } = useSession(session.id, backend);
 
   const markdown = error
     ? `# Failed to load transcript\n\n\`\`\`\n${error}\n\`\`\``
@@ -23,7 +30,7 @@ export function SessionDetail({ session }: { session: Session }) {
       markdown={markdown}
       actions={
         <ActionPanel>
-          <SessionActions session={session} onDeleted={pop} />
+          <SessionActions session={session} backend={backend} onDeleted={pop} />
           {toggleActions}
         </ActionPanel>
       }

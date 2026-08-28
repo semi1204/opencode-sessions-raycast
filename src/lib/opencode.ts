@@ -1,7 +1,6 @@
-import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
 import { promises as fsp } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -9,7 +8,10 @@ const execFileAsync = promisify(execFile);
 
 export const OPENCODE = "/opt/homebrew/bin/opencode";
 export const OPEN = "/usr/bin/open";
-export const CODE_CLI = "/usr/local/bin/code";
+export const ZED_CLI = "/opt/homebrew/bin/zed";
+export const SQLITE = "/usr/bin/sqlite3";
+
+const OPENCODE_DB = join(homedir(), ".local/share/opencode/opencode.db");
 
 const SESSION_DIFF_DIR = join(
   homedir(),
@@ -63,55 +65,115 @@ export type ExportData = {
   messages: ExportMessage[];
 };
 
-// opencode exits without draining its stdout pipe, so piped capture truncates
-// at the 64KB pipe buffer. Redirect stdout straight to a temp file instead.
-async function opencodeToString(args: string[]): Promise<string> {
-  const tmp = join(tmpdir(), `ocs-${randomBytes(6).toString("hex")}.json`);
-  const fd = await fsp.open(tmp, "w");
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(OPENCODE, args, {
-        stdio: ["ignore", fd.fd, "ignore"],
-      });
-      child.on("error", reject);
-      child.on("close", (code) =>
-        code === 0
-          ? resolve()
-          : reject(
-              new Error(`opencode ${args.join(" ")} exited with code ${code}`),
-            ),
-      );
-    });
-    return await fsp.readFile(tmp, "utf8");
-  } finally {
-    await fd.close();
-    fsp.unlink(tmp).catch(() => {});
+function assertSafeId(id: string): void {
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) {
+    throw new Error(`Unsafe session id: ${id}`);
   }
 }
 
-function stripToJson(out: string): string {
-  const brace = out.indexOf("{");
-  const bracket = out.indexOf("[");
-  const candidates = [brace, bracket].filter((i) => i >= 0);
-  if (candidates.length === 0) return out;
-  return out.slice(Math.min(...candidates));
+async function sqliteJson<T>(query: string): Promise<T[]> {
+  const { stdout } = await execFileAsync(
+    SQLITE,
+    ["-readonly", "-json", OPENCODE_DB, query],
+    { maxBuffer: 64 * 1024 * 1024 },
+  );
+  const trimmed = stdout.trim();
+  // sqlite3 -json prints nothing for an empty result set.
+  return trimmed ? (JSON.parse(trimmed) as T[]) : [];
 }
 
-export async function listSessions(maxCount: string): Promise<Session[]> {
-  const raw = await opencodeToString([
-    "session",
-    "list",
-    "--format",
-    "json",
-    "-n",
-    maxCount,
-  ]);
-  return JSON.parse(stripToJson(raw)) as Session[];
+// `opencode session list` only returns the CURRENT directory's project, and has
+// no cross-project flag — so it silently hides every session started in another
+// folder (VS Code, other terminals, etc). Read opencode's own SQLite store
+// directly instead to enumerate top-level sessions across ALL projects. Every
+// downstream action (export/delete/resume) resolves by id and is unaffected.
+export async function listSessions(): Promise<Session[]> {
+  const query =
+    "SELECT id, title, time_created AS created, time_updated AS updated, " +
+    "project_id AS projectId, directory FROM session " +
+    "WHERE parent_id IS NULL ORDER BY time_updated DESC";
+  try {
+    return await sqliteJson<Session>(query);
+  } catch (err) {
+    throw new Error(
+      `Failed to read opencode session database at ${OPENCODE_DB}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
 }
 
+type SessionInfoRow = {
+  title: string | null;
+  directory: string | null;
+  agent: string | null;
+  model: string | null;
+  cost: number | null;
+  additions: number | null;
+  deletions: number | null;
+  files: number | null;
+  created: number | null;
+  updated: number | null;
+};
+
+type MessageRow = { info: string; parts: string | null };
+
+// `opencode export` spawns the full CLI (~1.6s cold start) and serializes every
+// tool output (2MB+ per session). Read opencode's SQLite store directly and
+// extract only the fields the renderer uses: ~40ms and ~10x smaller payload.
 export async function exportSession(id: string): Promise<ExportData> {
-  const raw = await opencodeToString(["export", id]);
-  return JSON.parse(stripToJson(raw)) as ExportData;
+  assertSafeId(id);
+  const infoQuery =
+    "SELECT title, directory, agent, model, cost, " +
+    "summary_additions AS additions, summary_deletions AS deletions, " +
+    "summary_files AS files, time_created AS created, time_updated AS updated " +
+    `FROM session WHERE id = '${id}'`;
+  const msgQuery =
+    "SELECT m.data AS info, " +
+    "(SELECT json_group_array(json(x.j)) FROM (" +
+    "SELECT json_object(" +
+    "'type', json_extract(p.data,'$.type'), " +
+    "'text', CASE WHEN json_extract(p.data,'$.type') IN ('text','reasoning') " +
+    "THEN json_extract(p.data,'$.text') END, " +
+    "'tool', json_extract(p.data,'$.tool'), " +
+    "'name', json_extract(p.data,'$.name'), " +
+    "'state', json_object('status', json_extract(p.data,'$.state.status'), " +
+    "'title', json_extract(p.data,'$.state.title'))" +
+    ") AS j FROM part p WHERE p.message_id = m.id ORDER BY p.id) x) AS parts " +
+    `FROM message m WHERE m.session_id = '${id}' ORDER BY m.time_created, m.id`;
+
+  const [infoRows, msgRows] = await Promise.all([
+    sqliteJson<SessionInfoRow>(infoQuery),
+    sqliteJson<MessageRow>(msgQuery),
+  ]);
+
+  const row = infoRows[0];
+  const messages: ExportMessage[] = msgRows.map((r) => ({
+    info: JSON.parse(r.info) as ExportMessage["info"],
+    parts: r.parts ? (JSON.parse(r.parts) as ExportPart[]) : [],
+  }));
+
+  return {
+    info: {
+      title: row?.title ?? undefined,
+      directory: row?.directory ?? undefined,
+      agent: row?.agent ?? undefined,
+      model: row?.model
+        ? (JSON.parse(row.model) as { id?: string })
+        : undefined,
+      cost: row?.cost ?? undefined,
+      summary: {
+        additions: row?.additions ?? undefined,
+        deletions: row?.deletions ?? undefined,
+        files: row?.files ?? undefined,
+      },
+      time: {
+        created: row?.created ?? undefined,
+        updated: row?.updated ?? undefined,
+      },
+    },
+    messages,
+  };
 }
 
 // The net diff opencode records for a whole session (git snapshots). Tiny file,
@@ -162,8 +224,8 @@ end run`;
   await execFileAsync(OSASCRIPT, ["-e", script, dir, command]);
 }
 
-export async function openInVSCode(dir: string): Promise<void> {
-  await execFileAsync(CODE_CLI, [dir]);
+export async function openInZed(dir: string): Promise<void> {
+  await execFileAsync(ZED_CLI, [dir]);
 }
 
 export async function deleteSession(id: string): Promise<void> {

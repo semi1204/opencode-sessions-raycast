@@ -1,12 +1,8 @@
 import { useEffect, useState } from "react";
-import {
-  exportSession,
-  readSessionDiff,
-  type ExportData,
-  type FileDiff,
-} from "./opencode";
+import type { SessionBackend } from "./backend";
+import type { ExportData, FileDiff } from "./opencode";
 
-export function useSession(id: string) {
+export function useSession(id: string, backend: SessionBackend) {
   const [data, setData] = useState<ExportData | undefined>();
   const [diff, setDiff] = useState<FileDiff[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -16,7 +12,7 @@ export function useSession(id: string) {
     let cancelled = false;
     setIsLoading(true);
     setError(undefined);
-    Promise.all([exportSession(id), readSessionDiff(id)])
+    Promise.all([backend.exportSession(id), backend.readSessionDiff(id)])
       .then(([e, d]) => {
         if (cancelled) return;
         setData(e);
@@ -32,7 +28,7 @@ export function useSession(id: string) {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, backend]);
 
   return { data, diff, isLoading, error };
 }

@@ -9,21 +9,18 @@ import {
   showToast,
   Toast,
 } from "@raycast/api";
-import {
-  deleteSession,
-  openInGhostty,
-  openInVSCode,
-  resumeCommand,
-  type Session,
-} from "../lib/opencode";
+import type { SessionBackend } from "../lib/backend";
+import { openInZed, type Session } from "../lib/opencode";
 
 type Prefs = { ghosttyApp?: string };
 
 export function SessionActions({
   session,
+  backend,
   onDeleted,
 }: {
   session: Session;
+  backend: SessionBackend;
   onDeleted?: () => void;
 }) {
   const { ghosttyApp } = getPreferenceValues<Prefs>();
@@ -41,7 +38,7 @@ export function SessionActions({
     });
     if (!confirmed) return;
     try {
-      await deleteSession(session.id);
+      await backend.deleteSession(session.id);
       await showHUD("Session deleted");
       onDeleted?.();
     } catch (err) {
@@ -60,7 +57,7 @@ export function SessionActions({
         icon={Icon.Terminal}
         onAction={async () => {
           try {
-            await openInGhostty(app, session.directory, session.id);
+            await backend.resumeInGhostty(app, session.directory, session.id);
             await showHUD("Resuming session in Ghostty…");
           } catch (err) {
             await showToast({
@@ -73,22 +70,22 @@ export function SessionActions({
       />
       <Action.CopyToClipboard
         title="Copy Resume Command"
-        content={resumeCommand(session.directory, session.id)}
+        content={backend.resumeCommand(session.directory, session.id)}
         shortcut={Keyboard.Shortcut.Common.Copy}
       />
       <Action.CopyToClipboard title="Copy Session ID" content={session.id} />
       <Action
-        title="Open Project in VS Code"
+        title="Open Project in Zed"
         icon={Icon.Code}
         shortcut={Keyboard.Shortcut.Common.Open}
         onAction={async () => {
           try {
-            await openInVSCode(session.directory);
-            await showHUD("Opened project in VS Code");
+            await openInZed(session.directory);
+            await showHUD("Opened project in Zed");
           } catch (err) {
             await showToast({
               style: Toast.Style.Failure,
-              title: "Failed to open VS Code",
+              title: "Failed to open Zed",
               message: err instanceof Error ? err.message : String(err),
             });
           }

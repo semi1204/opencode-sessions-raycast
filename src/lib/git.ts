@@ -68,13 +68,10 @@ export async function groupIntoProjects(
   }
 
   const projects = Array.from(map.values());
+  // Keep every session on the project (delete-all + accurate count need the
+  // full set); the per-project display cap is applied in SessionsList.
   for (const p of projects) p.sessions.sort((a, b) => b.updated - a.updated);
-  // Real projects first (by recency); the catch-all Home bucket sinks to bottom.
-  projects.sort((a, b) => {
-    const aHome = a.key === HOME;
-    const bHome = b.key === HOME;
-    if (aHome !== bHome) return aHome ? 1 : -1;
-    return b.updated - a.updated;
-  });
+  // Sort projects purely by most-recent conversation (Home included).
+  projects.sort((a, b) => b.updated - a.updated);
   return projects;
 }
