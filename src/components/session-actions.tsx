@@ -2,17 +2,18 @@ import {
   Action,
   Alert,
   confirmAlert,
-  getPreferenceValues,
   Icon,
   Keyboard,
   showHUD,
   showToast,
   Toast,
 } from "@raycast/api";
-import type { SessionBackend } from "../lib/backend";
-import { openInZed, type Session } from "../lib/opencode";
+import { prefs } from "../lib/prefs";
+import type { Session, SessionBackend } from "../lib/session";
+import { errorMessage } from "../lib/util";
 
-type Prefs = { ghosttyApp?: string };
+const failToast = (title: string) => (err: unknown) =>
+  showToast({ style: Toast.Style.Failure, title, message: errorMessage(err) });
 
 export function SessionActions({
   session,
@@ -23,8 +24,7 @@ export function SessionActions({
   backend: SessionBackend;
   onDeleted?: () => void;
 }) {
-  const { ghosttyApp } = getPreferenceValues<Prefs>();
-  const app = ghosttyApp?.trim() || "/Applications/Ghostty.app";
+  const { editorApp } = prefs();
 
   async function handleDelete() {
     const confirmed = await confirmAlert({
@@ -37,36 +37,24 @@ export function SessionActions({
       },
     });
     if (!confirmed) return;
-    try {
-      await backend.deleteSession(session.id);
-      await showHUD("Session deleted");
-      onDeleted?.();
-    } catch (err) {
-      await showToast({
-        style: Toast.Style.Failure,
-        title: "Failed to delete session",
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
+    await backend
+      .deleteSession(session.id)
+      .then(() => showHUD("Session deleted"))
+      .then(onDeleted)
+      .catch(failToast("Failed to delete session"));
   }
 
   return (
     <>
       <Action
-        title="Resume in Ghostty"
+        title="Resume in Terminal"
         icon={Icon.Terminal}
-        onAction={async () => {
-          try {
-            await backend.resumeInGhostty(app, session.directory, session.id);
-            await showHUD("Resuming session in Ghostty…");
-          } catch (err) {
-            await showToast({
-              style: Toast.Style.Failure,
-              title: "Failed to open Ghostty",
-              message: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }}
+        onAction={() =>
+          backend
+            .resumeInTerminal(session.directory, session.id)
+            .then(() => showHUD("Resuming session…"))
+            .catch(failToast("Failed to resume session"))
+        }
       />
       <Action.CopyToClipboard
         title="Copy Resume Command"
@@ -74,23 +62,15 @@ export function SessionActions({
         shortcut={Keyboard.Shortcut.Common.Copy}
       />
       <Action.CopyToClipboard title="Copy Session ID" content={session.id} />
-      <Action
-        title="Open Project in Zed"
-        icon={Icon.Code}
-        shortcut={Keyboard.Shortcut.Common.Open}
-        onAction={async () => {
-          try {
-            await openInZed(session.directory);
-            await showHUD("Opened project in Zed");
-          } catch (err) {
-            await showToast({
-              style: Toast.Style.Failure,
-              title: "Failed to open Zed",
-              message: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }}
-      />
+      {editorApp && (
+        <Action.Open
+          title={`Open Project in ${editorApp.name}`}
+          icon={Icon.Code}
+          target={session.directory}
+          application={editorApp}
+          shortcut={Keyboard.Shortcut.Common.Open}
+        />
+      )}
       <Action.ShowInFinder path={session.directory} />
       <Action
         title="Delete Session"

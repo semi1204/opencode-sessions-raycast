@@ -7,6 +7,7 @@ export default function Command() {
       listSessions={listCodexSessions}
       backend={codexBackend}
       emptyTitle="No Codex sessions found"
+      emptyDescription="Sessions are read from ~/.codex (Codex CLI 0.15+). If you use CODEX_HOME, set it in preferences."
     />
   );
 }

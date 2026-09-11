@@ -10,19 +10,21 @@ import {
   Toast,
 } from "@raycast/api";
 import { useEffect, useState } from "react";
-import type { SessionBackend } from "../lib/backend";
 import { groupIntoProjects, type Project } from "../lib/git";
-import type { Session } from "../lib/opencode";
+import type { Session, SessionBackend } from "../lib/session";
+import { errorMessage } from "../lib/util";
 import { SessionsList } from "./sessions-list";
 
 export function ProjectsCommand({
   listSessions,
   backend,
   emptyTitle,
+  emptyDescription,
 }: {
   listSessions: () => Promise<Session[]>;
   backend: SessionBackend;
   emptyTitle: string;
+  emptyDescription: string;
 }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -39,7 +41,7 @@ export function ProjectsCommand({
           await showToast({
             style: Toast.Style.Failure,
             title: "Failed to load sessions",
-            message: err instanceof Error ? err.message : String(err),
+            message: errorMessage(err),
           });
         }
       } finally {
@@ -81,7 +83,7 @@ export function ProjectsCommand({
     } catch (err) {
       toast.style = Toast.Style.Failure;
       toast.title = `Deleted ${done}/${count}, then failed`;
-      toast.message = err instanceof Error ? err.message : String(err);
+      toast.message = errorMessage(err);
       // Drop the successfully-deleted sessions so a retry only hits survivors.
       setProjects((prev) =>
         prev.map((p) =>
@@ -96,7 +98,11 @@ export function ProjectsCommand({
   return (
     <List isLoading={isLoading} searchBarPlaceholder="Filter projects">
       {!isLoading && projects.length === 0 ? (
-        <List.EmptyView title={emptyTitle} icon={Icon.Message} />
+        <List.EmptyView
+          title={emptyTitle}
+          description={emptyDescription}
+          icon={Icon.Message}
+        />
       ) : (
         projects.map((p) => (
           <List.Item

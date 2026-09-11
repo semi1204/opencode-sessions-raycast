@@ -1,11 +1,9 @@
-import { execFile } from "node:child_process";
+import { promises as fsp } from "node:fs";
 import { homedir } from "node:os";
-import { basename } from "node:path";
-import { promisify } from "node:util";
-import type { Session } from "./opencode";
+import { basename, dirname, join, resolve } from "node:path";
+import { exists } from "./files";
+import { byUpdated, type Session } from "./session";
 
-const execFileAsync = promisify(execFile);
-const GIT = "/usr/bin/git";
 const HOME = homedir();
 
 export type Project = {
@@ -16,62 +14,63 @@ export type Project = {
   updated: number;
 };
 
-async function gitRoot(dir: string): Promise<string | null> {
-  try {
-    const { stdout } = await execFileAsync(
-      GIT,
-      ["-C", dir, "rev-parse", "--show-toplevel"],
-      { timeout: 3000 },
-    );
-    return stdout.trim() || null;
-  } catch {
-    return null;
-  }
+// `.git` is a directory for a normal checkout, or a "gitdir: <path>" file for
+// worktrees and submodules — a repo only if that path still exists (stale
+// pointer files, e.g. from Logseq, must not turn a plain folder into a repo).
+async function isRepoRoot(dir: string): Promise<boolean> {
+  const dotGit = join(dir, ".git");
+  const stat = await fsp.stat(dotGit).catch(() => null);
+  if (!stat) return false;
+  if (stat.isDirectory()) return true;
+  const target = (await fsp.readFile(dotGit, "utf8")).match(
+    /^gitdir:\s*(.+)$/m,
+  )?.[1];
+  return target ? exists(resolve(dir, target.trim())) : false;
 }
 
-function projectName(key: string): string {
-  if (key === HOME) return "Home";
-  return basename(key) || key;
-}
+const findRepoRoot = async (dir: string): Promise<string | null> =>
+  (await isRepoRoot(dir))
+    ? dir
+    : dirname(dir) === dir
+      ? null
+      : findRepoRoot(dirname(dir));
 
-// Sessions mostly report projectId "global" (launched from home), so the real
-// per-project signal is the working directory. Group by the git repo root of
-// that directory when available, otherwise the directory itself.
+// `git rev-parse --show-toplevel` without spawning git (~100ms for 40 dirs vs
+// ~2ms): walk up to the nearest .git. A vanished directory has no root, like git.
+const gitRoot = async (dir: string): Promise<string | null> =>
+  (await exists(dir)) ? findRepoRoot(dir) : null;
+
+const projectName = (key: string): string =>
+  key === HOME ? "Home" : basename(key) || key;
+
+// Sessions mostly report the home directory as their project (launched from
+// there), so the real per-project signal is the working directory. Group by the
+// git repo root of that directory when available, otherwise the directory itself.
 export async function groupIntoProjects(
   sessions: Session[],
 ): Promise<Project[]> {
-  const dirs = Array.from(new Set(sessions.map((s) => s.directory)));
-  const rootByDir = new Map<string, string>();
-  await Promise.all(
-    dirs.map(async (d) => {
-      const root = (await gitRoot(d)) ?? d;
-      rootByDir.set(d, root);
-    }),
+  const dirs = [...new Set(sessions.map((s) => s.directory))];
+  const rootByDir = new Map(
+    await Promise.all(
+      dirs.map(async (d) => [d, (await gitRoot(d)) ?? d] as const),
+    ),
   );
-
-  const map = new Map<string, Project>();
-  for (const s of sessions) {
+  // Keep every session on the project (delete-all + accurate count need the
+  // full set); the per-project display cap is applied in SessionsList.
+  const byKey = sessions.reduce((m, s) => {
     const key = rootByDir.get(s.directory) ?? s.directory;
-    let p = map.get(key);
-    if (!p) {
-      p = {
+    return m.set(key, [...(m.get(key) ?? []), s]);
+  }, new Map<string, Session[]>());
+  return byUpdated(
+    [...byKey].map(([key, group]) => {
+      const sorted = byUpdated(group);
+      return {
         key,
         name: projectName(key),
         directory: key,
-        sessions: [],
-        updated: 0,
+        sessions: sorted,
+        updated: sorted[0].updated,
       };
-      map.set(key, p);
-    }
-    p.sessions.push(s);
-    if (s.updated > p.updated) p.updated = s.updated;
-  }
-
-  const projects = Array.from(map.values());
-  // Keep every session on the project (delete-all + accurate count need the
-  // full set); the per-project display cap is applied in SessionsList.
-  for (const p of projects) p.sessions.sort((a, b) => b.updated - a.updated);
-  // Sort projects purely by most-recent conversation (Home included).
-  projects.sort((a, b) => b.updated - a.updated);
-  return projects;
+    }),
+  );
 }

@@ -2,29 +2,36 @@
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "opencode-sessions",
   "title": "OpenCode Sessions",
-  "description": "Browse opencode sessions grouped by project, preview transcripts as markdown, and resume in Ghostty.",
+  "description": "Browse opencode, Codex and Claude Code sessions grouped by project, preview transcripts and diffs as markdown, resume them in your terminal, and reclaim disk space.",
   "icon": "icon.png",
+  "author": "YOUR_RAYCAST_USERNAME",
+  "categories": ["Developer Tools", "Productivity"],
+  "platforms": ["macOS"],
   "license": "MIT",
+  "keywords": ["opencode", "codex", "claude code", "sessions", "resume", "ghostty"],
   "commands": [
     {
       "name": "opencode-sessions",
-      "title": "OpenCode Sessions",
-      "description": "List opencode sessions grouped by project directory and resume them in Ghostty",
+      "title": "Browse OpenCode Sessions",
+      "subtitle": "opencode",
+      "description": "List opencode sessions grouped by project, preview transcripts and diffs, resume or delete them",
       "keywords": ["ocs", "opencode"],
       "mode": "view"
     },
     {
       "name": "codex-sessions",
-      "title": "Codex Sessions",
-      "description": "List Codex sessions grouped by project directory, resume them in Ghostty, and delete their local storage",
+      "title": "Browse Codex Sessions",
+      "subtitle": "Codex CLI",
+      "description": "List Codex CLI sessions grouped by project, preview transcripts, resume or delete them",
       "keywords": ["cxs", "codex"],
       "icon": "codex-icon.png",
       "mode": "view"
     },
     {
       "name": "claude-sessions",
-      "title": "Claude Code Sessions",
-      "description": "List Claude Code sessions grouped by project directory, resume them in Ghostty, and delete their local storage",
+      "title": "Browse Claude Code Sessions",
+      "subtitle": "Claude Code",
+      "description": "List Claude Code sessions grouped by project, preview transcripts, resume or delete them",
       "keywords": ["cls", "claude"],
       "icon": "claude-icon.png",
       "mode": "view"
@@ -32,24 +39,82 @@
   ],
   "preferences": [
     {
+      "name": "terminalApp",
+      "type": "dropdown",
+      "required": false,
+      "title": "Terminal",
+      "description": "Terminal used by the Resume action. Ghostty needs version 1.3 or newer.",
+      "default": "ghostty",
+      "data": [
+        { "title": "Ghostty", "value": "ghostty" },
+        { "title": "Terminal", "value": "terminal" },
+        { "title": "iTerm", "value": "iterm" }
+      ]
+    },
+    {
+      "name": "editorApp",
+      "type": "appPicker",
+      "required": false,
+      "title": "Editor",
+      "description": "App used by the Open Project action (e.g. Zed, VS Code, Cursor)."
+    },
+    {
       "name": "maxCount",
       "type": "textfield",
       "required": false,
       "title": "Max Sessions Per Project",
       "description": "Maximum number of most-recent sessions shown within each project.",
-      "default": "100"
+      "default": "100",
+      "placeholder": "100"
     },
     {
-      "name": "ghosttyApp",
+      "name": "opencodePath",
       "type": "textfield",
       "required": false,
-      "title": "Ghostty App Path",
-      "description": "Path to the Ghostty app bundle used to resume sessions.",
-      "default": "/Applications/Ghostty.app"
+      "title": "opencode Path",
+      "description": "Path to the opencode binary. Leave empty to search Homebrew and the official installer locations.",
+      "placeholder": "/opt/homebrew/bin/opencode"
+    },
+    {
+      "name": "codexPath",
+      "type": "textfield",
+      "required": false,
+      "title": "codex Path",
+      "description": "Path to the codex binary. Leave empty to search Homebrew, npm and the official installer locations.",
+      "placeholder": "/opt/homebrew/bin/codex"
+    },
+    {
+      "name": "claudePath",
+      "type": "textfield",
+      "required": false,
+      "title": "claude Path",
+      "description": "Path to the claude binary. Leave empty to search Homebrew, npm and the native installer locations.",
+      "placeholder": "~/.local/bin/claude"
+    },
+    {
+      "name": "opencodeDataDir",
+      "type": "directory",
+      "required": false,
+      "title": "opencode Data Directory",
+      "description": "Set this if you use XDG_DATA_HOME. Default: ~/.local/share/opencode"
+    },
+    {
+      "name": "codexHome",
+      "type": "directory",
+      "required": false,
+      "title": "Codex Home",
+      "description": "Set this if you use CODEX_HOME. Default: ~/.codex"
+    },
+    {
+      "name": "claudeConfigDir",
+      "type": "directory",
+      "required": false,
+      "title": "Claude Config Directory",
+      "description": "Set this if you use CLAUDE_CONFIG_DIR. Default: ~/.claude"
     }
   ],
   "dependencies": {
-    "@raycast/api": "^1.88.4",
+    "@raycast/api": "^1.104.21",
     "@raycast/utils": "^1.18.0"
   },
   "devDependencies": {
@@ -63,6 +128,8 @@
   "scripts": {
     "build": "ray build",
     "dev": "ray develop",
-    "lint": "ray lint"
+    "lint": "ray lint",
+    "fix-lint": "ray lint --fix",
+    "publish": "npx @raycast/api@latest publish"
   }
 }

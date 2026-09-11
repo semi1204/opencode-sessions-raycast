@@ -6,10 +6,10 @@ import {
   List,
 } from "@raycast/api";
 import { useEffect, useState } from "react";
-import type { SessionBackend } from "../lib/backend";
 import type { Project } from "../lib/git";
-import type { ExportData, FileDiff } from "../lib/opencode";
 import { renderSessionFlow } from "../lib/render";
+import type { ExportData, FileDiff, SessionBackend } from "../lib/session";
+import { errorMessage } from "../lib/util";
 import { SessionActions } from "./session-actions";
 import { SessionDetail } from "./session-detail";
 import { useViewOpts } from "./view-toggles";
@@ -43,13 +43,11 @@ export function SessionsList({
     let cancelled = false;
     Promise.all(
       sessions.map(
-        async (s) => [s.id, await backend.readSessionDiff(s.id)] as const,
+        async (s) =>
+          [s.id, await backend.readSessionDiff(s.id).catch(() => [])] as const,
       ),
     ).then((pairs) => {
-      if (cancelled) return;
-      const map: Record<string, FileDiff[]> = {};
-      for (const [id, d] of pairs) map[id] = d;
-      setDiffCache(map);
+      if (!cancelled) setDiffCache(Object.fromEntries(pairs));
     });
     return () => {
       cancelled = true;
@@ -68,10 +66,7 @@ export function SessionsList({
       })
       .catch((err) => {
         if (!cancelled)
-          setErrorCache((p) => ({
-            ...p,
-            [selectedId]: err instanceof Error ? err.message : String(err),
-          }));
+          setErrorCache((p) => ({ ...p, [selectedId]: errorMessage(err) }));
       });
     return () => {
       cancelled = true;
@@ -89,9 +84,9 @@ export function SessionsList({
   function statTag(id: string): string | undefined {
     const d = diffCache[id];
     if (!d || d.length === 0) return undefined;
-    const a = d.reduce((n, f) => n + (f.additions ?? 0), 0);
-    const del = d.reduce((n, f) => n + (f.deletions ?? 0), 0);
-    return `+${a} −${del}`;
+    const sum = (pick: (f: FileDiff) => number | undefined) =>
+      d.reduce((n, f) => n + (pick(f) ?? 0), 0);
+    return `+${sum((f) => f.additions)} −${sum((f) => f.deletions)}`;
   }
 
   function handleDeleted(id: string) {
@@ -113,6 +108,7 @@ export function SessionsList({
             id={s.id}
             icon={Icon.Message}
             title={s.title || "Untitled"}
+            keywords={s.keywords}
             accessories={[
               ...(tag ? [{ tag }] : []),
               { date: new Date(s.updated) },

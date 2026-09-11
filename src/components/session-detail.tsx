@@ -1,7 +1,6 @@
 import { ActionPanel, Detail, useNavigation } from "@raycast/api";
-import type { SessionBackend } from "../lib/backend";
-import type { Session } from "../lib/opencode";
 import { renderSessionFlow } from "../lib/render";
+import type { Session, SessionBackend } from "../lib/session";
 import { useSession } from "../lib/use-session";
 import { SessionActions } from "./session-actions";
 import { useViewOpts } from "./view-toggles";

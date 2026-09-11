@@ -1,113 +1,58 @@
 # OpenCode Sessions
 
-A personal, local-only [Raycast](https://raycast.com) extension to browse
-[opencode](https://opencode.ai) sessions grouped by project, read each session's
-git diffs and conversation flow as markdown, resume a session in
-[Ghostty](https://ghostty.org), and delete sessions to reclaim space.
+Built with vibe coding — 이 프로젝트는 바이브코딩으로 만들었습니다.
 
-> Local-only: installed via `ray develop`, not published to the Raycast Store.
 
-## Features
+Browse your local [opencode](https://opencode.ai), [Codex CLI](https://developers.openai.com/codex) and [Claude Code](https://claude.ai/code) sessions from Raycast — grouped by project, previewed as markdown, resumed in your terminal, and deleted when you want the disk space back.
 
-- **Drill-down by project** — `Projects → Sessions → Full transcript`.
-  Sessions are grouped by the git repo root of their working directory (falling
-  back to the directory itself). Real repos surface first; home-dir sessions land
-  in a `Home` bucket.
-- **Flow view** — each session renders as markdown:
-  - `## Changes` — the net git diff of the session (per-file, syntax-highlighted
-    ` ```diff ` blocks).
-  - `## Conversation` — the real user↔assistant turns, grouped per user turn.
-- **Toggles** (in-view actions, instant re-render):
-  - `⌘D` diffs (on by default)
-  - `⌘T` tool calls (off by default)
-  - `⌘R` assistant reasoning (off by default)
-- **Resume in Ghostty** (`↵`) — opens one new Ghostty window in the session's
-  directory and resumes the session.
-- **Delete session** (`⌃X`) — permanently deletes a session (with confirmation)
-  to reclaim disk space.
-- Copy resume command / session id, open project in VS Code, reveal in Finder.
+Everything is read from the tools' own on-disk state. Nothing leaves your machine and no server or API key is needed.
+
+## Commands
+
+| Command | Reads from |
+| --- | --- |
+| **Browse OpenCode Sessions** | `~/.local/share/opencode/opencode.db` (opencode 1.15+) |
+| **Browse Codex Sessions** | `~/.codex/sessions`, `session_index.jsonl` (Codex CLI 0.15+) |
+| **Browse Claude Code Sessions** | `~/.claude/projects/*/*.jsonl` (Claude Code 2.x) |
+
+Each command drills down `Projects → Sessions → Full transcript`:
+
+- **Projects** are the git repo root of each session's working directory (or the directory itself). Sessions started from your home directory land in a `Home` bucket.
+- **Sessions** show a live markdown preview: the net git diff of the session (opencode) and the user ↔ assistant flow. Toggle `⌘D` diffs, `⌘T` tool calls, `⌘R` reasoning.
+- **Actions**: `↵` Resume in Terminal · `⌘O` Open Project in your editor · `⌘C` Copy Resume Command · Copy Session ID · Show in Finder · `⌃X` Delete Session (with confirmation, files go to the Trash).
+- On a project: **Delete All Sessions in Project** (`⌃X`, with confirmation).
+
+Deleting removes every local trace of a session — transcript, subagent transcripts, file snapshots, index and history entries — so the tool's own session list stays consistent.
 
 ## Requirements
 
-- macOS. Hard-coded tool paths (edit `src/lib/opencode.ts` if yours differ):
-  - opencode: `/opt/homebrew/bin/opencode`
-  - VS Code CLI: `/usr/local/bin/code`
-  - Ghostty: launched via AppleScript against the app named `Ghostty`
-- opencode `1.15+` (uses `opencode session list`, `opencode export`,
-  `opencode session delete`).
-- Ghostty `1.3+` (uses its AppleScript scripting API).
-
-## Install (local dev)
-
-```bash
-cd extension
-npm install
-npx ray build -e dist     # typecheck
-npx ray lint --fix
-npx ray develop           # installs into Raycast; persists after you stop it
-```
-
-Then search **OpenCode Sessions** (aliases `ocs`, `opencode`) in Raycast.
+- macOS.
+- At least one of opencode, Codex CLI or Claude Code, installed and used at least once.
+- To resume sessions: [Ghostty](https://ghostty.org) 1.3+ (default), Terminal, or iTerm — pick one in preferences.
 
 ## Preferences
 
-- **Max Sessions** — how many recent sessions to load (`-n`, default `100`).
-- **Ghostty App Path** — currently unused; Ghostty is targeted by app name via
-  AppleScript. Kept for a possible future fallback.
+- **Terminal** — app used by *Resume in Terminal*.
+- **Editor** — app used by *Open Project in …* (Zed, VS Code, Cursor, …). The action is hidden until set.
+- **Max Sessions Per Project** — display cap per project (default `100`).
+- **opencode / codex / claude Path** — only needed if a binary is installed somewhere unusual. By default Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`), `~/.local/bin`, `~/.npm-global/bin`, `~/.opencode/bin`, `~/.bun/bin` and `~/.volta/bin` are searched.
+- **opencode Data Directory / Codex Home / Claude Config Directory** — set these if you use `XDG_DATA_HOME`, `CODEX_HOME` or `CLAUDE_CONFIG_DIR`. Raycast does not see your shell environment.
 
 ## How it works
 
-All data is read offline — no `opencode serve` HTTP server is required.
+- **opencode** — sessions, messages and parts are read straight from opencode's SQLite store (`sqlite3 -readonly`), which is ~40× faster than shelling out to `opencode export`. The per-session diff comes from `storage/session_diff/<id>.json`. Deleting uses `opencode session delete`.
+- **Codex** — titles come from `session_index.jsonl`; the working directory from each rollout's `session_meta` line (only the first line is read, rollouts can be hundreds of MB). Subagent threads are hidden. Deleting trashes the rollout (and its subagent rollouts) and drops the session from the index, `history.jsonl` and `thread_history_1.sqlite`.
+- **Claude Code** — only the first and last 128 KB of each transcript are read for the list (working directory, latest AI title, "is this an empty shell"). Injected `<system-reminder>` / slash-command messages are hidden from previews.
 
-| What | Source |
-| --- | --- |
-| Session list | `opencode session list --format json -n <n>` (top-level sessions) |
-| Transcript + per-turn diffs | `opencode export <id>` |
-| Net session diff (`## Changes`) | `~/.local/share/opencode/storage/session_diff/<id>.json` |
-| Project grouping | `git -C <dir> rev-parse --show-toplevel` per distinct directory |
-| Resume | Ghostty AppleScript `new surface configuration` + `new window` |
-| Delete | `opencode session delete <id>` |
+Tested with opencode 1.18, Codex CLI 0.153 and Claude Code 2.1. The on-disk formats are those tools' internal state and may change between versions.
 
-### Non-obvious things learned building this
+## Development
 
-- **64KB pipe truncation.** `opencode export` / `session list` exit without
-  draining stdout, so a normal piped capture (`execFile`) truncates at the 64KB
-  pipe buffer. Fix: redirect the child's stdout straight to a temp file, then
-  read the file (`opencodeToString` in `src/lib/opencode.ts`).
-- **Injected context in the first user message.** opencode prepends the project
-  instruction files (`AGENTS.md` / `CLAUDE.md` / loaded skills) to the first user
-  message, separated from the real prompt by a run of 4+ newlines. It also injects
-  `<system-reminder>…</system-reminder>` blocks. Both are stripped in
-  `src/lib/render.ts` so the transcript shows the actual conversation.
-- **All sessions are `projectId: "global"`** when opencode is launched from a
-  non-git directory (e.g. `~`). The real per-project signal is the working
-  directory, hence the git-root grouping.
-- **Ghostty must be launched via AppleScript, not `open -na … -e`.** On macOS
-  `open -n` spawns a *second* Ghostty instance and its `--args` never reach the
-  running app, so the working directory is ignored and macOS state-restoration
-  duplicates tabs. The scripting API opens exactly one new window with the correct
-  cwd. `window-save-state = never` in the Ghostty config prevents restored tabs on
-  cold start.
-- **SQLite space.** `opencode session delete` removes rows but SQLite doesn't
-  shrink the DB file until `VACUUM`. To actually reclaim disk after bulk deletes:
-  quit opencode, then `sqlite3 ~/.local/share/opencode/opencode.db "VACUUM;"`.
-
-## Project layout
-
-```
-extension/
-  src/
-    opencode-sessions.tsx        # command entry: Projects list
-    lib/
-      opencode.ts                # data + actions (list/export/diff/delete/ghostty)
-      git.ts                     # project grouping
-      render.ts                  # flow + diff markdown
-      use-session.ts             # per-session load hook
-    components/
-      sessions-list.tsx          # L2: sessions in a project
-      session-detail.tsx         # L3: full-screen transcript
-      session-actions.tsx        # shared actions (resume/copy/vscode/delete)
-      view-toggles.tsx           # ⌘D / ⌘T / ⌘R toggles
+```bash
+npm install
+npm run dev      # installs into Raycast; persists after you stop it
+npm run build    # typecheck + distribution build
+npm run lint     # eslint + prettier
 ```
 
 ## License

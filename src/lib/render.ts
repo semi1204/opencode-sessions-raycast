@@ -1,4 +1,7 @@
-import type { ExportData, ExportMessage, FileDiff } from "./opencode";
+import type { ExportData, ExportMessage, FileDiff } from "./session";
+
+// Phase 1: extract user/assistant messages from transcript
+// Phase 2: render markdown preview and diff sections
 
 export type RenderOpts = {
   showReasoning: boolean;

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import type { SessionBackend } from "./backend";
-import type { ExportData, FileDiff } from "./opencode";
+import type { ExportData, FileDiff, SessionBackend } from "./session";
+import { errorMessage } from "./util";
 
 export function useSession(id: string, backend: SessionBackend) {
   const [data, setData] = useState<ExportData | undefined>();
@@ -19,8 +19,7 @@ export function useSession(id: string, backend: SessionBackend) {
         setDiff(d);
       })
       .catch((err) => {
-        if (!cancelled)
-          setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) setError(errorMessage(err));
       })
       .finally(() => {
         if (!cancelled) setIsLoading(false);

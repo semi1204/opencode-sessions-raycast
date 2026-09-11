@@ -1,81 +1,45 @@
-import { execFile } from "node:child_process";
 import { promises as fsp } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { parseJson } from "./files";
+import { dataDir, prefs, resolveBinary } from "./prefs";
+import {
+  type ExportData,
+  type ExportMessage,
+  type ExportPart,
+  type FileDiff,
+  type Session,
+  type SessionBackend,
+} from "./session";
+import { execFileAsync, openInTerminal, SQLITE } from "./shell";
+import { errorMessage } from "./util";
 
-const execFileAsync = promisify(execFile);
+// Phase 1: open local opencode SQLite database
+// Phase 2: read session rows and filter by project
+// Phase 3: build message and diff transcript for preview
 
-export const OPENCODE = "/opt/homebrew/bin/opencode";
-export const OPEN = "/usr/bin/open";
-export const ZED_CLI = "/opt/homebrew/bin/zed";
-export const SQLITE = "/usr/bin/sqlite3";
+const opencodeBin = () => resolveBinary("opencode", prefs().opencodePath);
+const dbPath = () =>
+  join(
+    dataDir(prefs().opencodeDataDir, join(homedir(), ".local/share/opencode")),
+    "opencode.db",
+  );
+const sessionDiffDir = () =>
+  join(
+    dataDir(prefs().opencodeDataDir, join(homedir(), ".local/share/opencode")),
+    "storage/session_diff",
+  );
 
-const OPENCODE_DB = join(homedir(), ".local/share/opencode/opencode.db");
-
-const SESSION_DIFF_DIR = join(
-  homedir(),
-  ".local/share/opencode/storage/session_diff",
-);
-
-export type Session = {
-  id: string;
-  title: string;
-  created: number;
-  updated: number;
-  projectId: string;
-  directory: string;
-};
-
-export type FileDiff = {
-  file: string;
-  patch?: string;
-  additions?: number;
-  deletions?: number;
-  status?: string;
-};
-
-export type ExportPart = {
-  type: string;
-  text?: string;
-  tool?: string;
-  name?: string;
-  state?: { status?: string; title?: string };
-};
-
-export type ExportMessage = {
-  info: {
-    role?: string;
-    time?: { created?: number };
-    summary?: { diffs?: FileDiff[] };
-  };
-  parts: ExportPart[];
-};
-
-export type ExportData = {
-  info: {
-    title?: string;
-    directory?: string;
-    agent?: string;
-    model?: { id?: string };
-    cost?: number;
-    summary?: { additions?: number; deletions?: number; files?: number };
-    time?: { created?: number; updated?: number };
-  };
-  messages: ExportMessage[];
-};
-
+// opencode ids are not UUIDs (ses_…); they are still interpolated into SQL.
 function assertSafeId(id: string): void {
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) {
-    throw new Error(`Unsafe session id: ${id}`);
-  }
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Unsafe session id: ${id}`);
 }
 
 async function sqliteJson<T>(query: string): Promise<T[]> {
   const { stdout } = await execFileAsync(
     SQLITE,
-    ["-readonly", "-json", OPENCODE_DB, query],
-    { maxBuffer: 64 * 1024 * 1024 },
+    ["-readonly", "-json", dbPath(), query],
+    { maxBuffer: 256 * 1024 * 1024 },
   );
   const trimmed = stdout.trim();
   // sqlite3 -json prints nothing for an empty result set.
@@ -89,16 +53,14 @@ async function sqliteJson<T>(query: string): Promise<T[]> {
 // downstream action (export/delete/resume) resolves by id and is unaffected.
 export async function listSessions(): Promise<Session[]> {
   const query =
-    "SELECT id, title, time_created AS created, time_updated AS updated, " +
-    "project_id AS projectId, directory FROM session " +
+    "SELECT id, title, time_updated AS updated, directory FROM session " +
     "WHERE parent_id IS NULL ORDER BY time_updated DESC";
   try {
     return await sqliteJson<Session>(query);
   } catch (err) {
     throw new Error(
-      `Failed to read opencode session database at ${OPENCODE_DB}: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
+      `Failed to read ${dbPath()} (opencode 1.15+ keeps sessions in SQLite; ` +
+        `if you use XDG_DATA_HOME, set the data directory in preferences): ${errorMessage(err)}`,
     );
   }
 }
@@ -117,6 +79,30 @@ type SessionInfoRow = {
 };
 
 type MessageRow = { info: string; parts: string | null };
+
+const toInfo = (row: SessionInfoRow): ExportData["info"] => ({
+  title: row.title ?? undefined,
+  directory: row.directory ?? undefined,
+  agent: row.agent ?? undefined,
+  model: row.model
+    ? (parseJson<{ id?: string }>(row.model) ?? undefined)
+    : undefined,
+  cost: row.cost ?? undefined,
+  summary: {
+    additions: row.additions ?? undefined,
+    deletions: row.deletions ?? undefined,
+    files: row.files ?? undefined,
+  },
+  time: {
+    created: row.created ?? undefined,
+    updated: row.updated ?? undefined,
+  },
+});
+
+const toMessage = (row: MessageRow): ExportMessage => ({
+  info: JSON.parse(row.info) as ExportMessage["info"],
+  parts: row.parts ? (JSON.parse(row.parts) as ExportPart[]) : [],
+});
 
 // `opencode export` spawns the full CLI (~1.6s cold start) and serializes every
 // tool output (2MB+ per session). Read opencode's SQLite store directly and
@@ -142,38 +128,12 @@ export async function exportSession(id: string): Promise<ExportData> {
     ") AS j FROM part p WHERE p.message_id = m.id ORDER BY p.id) x) AS parts " +
     `FROM message m WHERE m.session_id = '${id}' ORDER BY m.time_created, m.id`;
 
-  const [infoRows, msgRows] = await Promise.all([
+  const [[row], msgRows] = await Promise.all([
     sqliteJson<SessionInfoRow>(infoQuery),
     sqliteJson<MessageRow>(msgQuery),
   ]);
-
-  const row = infoRows[0];
-  const messages: ExportMessage[] = msgRows.map((r) => ({
-    info: JSON.parse(r.info) as ExportMessage["info"],
-    parts: r.parts ? (JSON.parse(r.parts) as ExportPart[]) : [],
-  }));
-
-  return {
-    info: {
-      title: row?.title ?? undefined,
-      directory: row?.directory ?? undefined,
-      agent: row?.agent ?? undefined,
-      model: row?.model
-        ? (JSON.parse(row.model) as { id?: string })
-        : undefined,
-      cost: row?.cost ?? undefined,
-      summary: {
-        additions: row?.additions ?? undefined,
-        deletions: row?.deletions ?? undefined,
-        files: row?.files ?? undefined,
-      },
-      time: {
-        created: row?.created ?? undefined,
-        updated: row?.updated ?? undefined,
-      },
-    },
-    messages,
-  };
+  if (!row) throw new Error(`Session ${id} not found in ${dbPath()}`);
+  return { info: toInfo(row), messages: msgRows.map(toMessage) };
 }
 
 // The net diff opencode records for a whole session (git snapshots). Tiny file,
@@ -181,53 +141,26 @@ export async function exportSession(id: string): Promise<ExportData> {
 export async function readSessionDiff(id: string): Promise<FileDiff[]> {
   try {
     const raw = await fsp.readFile(
-      join(SESSION_DIFF_DIR, `${id}.json`),
+      join(sessionDiffDir(), `${id}.json`),
       "utf8",
     );
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as FileDiff[]) : [];
   } catch {
     return [];
   }
 }
 
-export function resumeCommand(dir: string, id: string): string {
-  return `opencode ${dir} --session ${id}`;
-}
-
-const OSASCRIPT = "/usr/bin/osascript";
-
-// `open -na Ghostty --args ... -e ...` is unreliable: -n spawns a second app
-// instance and its args never reach a running Ghostty, so the working directory
-// is ignored and macOS state-restoration duplicates tabs. Ghostty 1.3+ exposes a
-// scripting API — create one new window in the RUNNING instance with the correct
-// cwd and command instead.
-export async function openInGhostty(
-  _ghosttyApp: string,
-  dir: string,
-  id: string,
-): Promise<void> {
-  // Set cwd via `initial working directory` and resume by session id only, so
-  // paths with spaces don't need shell quoting (session ids are always safe).
-  const command = `${OPENCODE} --session ${id}`;
-  const script = `on run argv
-  set d to item 1 of argv
-  set c to item 2 of argv
-  tell application "Ghostty"
-    set cfg to new surface configuration
-    set initial working directory of cfg to d
-    set command of cfg to c
-    set win to new window with configuration cfg
-    activate window win
-  end tell
-end run`;
-  await execFileAsync(OSASCRIPT, ["-e", script, dir, command]);
-}
-
-export async function openInZed(dir: string): Promise<void> {
-  await execFileAsync(ZED_CLI, [dir]);
-}
-
 export async function deleteSession(id: string): Promise<void> {
-  await execFileAsync(OPENCODE, ["session", "delete", id]);
+  assertSafeId(id);
+  await execFileAsync(await opencodeBin(), ["session", "delete", id]);
 }
+
+export const opencodeBackend: SessionBackend = {
+  exportSession,
+  readSessionDiff,
+  deleteSession,
+  resumeCommand: (dir, id) => `opencode ${dir} --session ${id}`,
+  resumeInTerminal: async (dir, id) =>
+    openInTerminal(dir, await opencodeBin(), ["--session", id]),
+};

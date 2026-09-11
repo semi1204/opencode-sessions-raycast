@@ -1,32 +1,46 @@
-import { execFile } from "node:child_process";
+import { trash } from "@raycast/api";
 import { promises as fsp } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
-import type { SessionBackend } from "./backend";
-import type {
-  ExportData,
-  ExportMessage,
-  ExportPart,
-  Session,
-} from "./opencode";
+import {
+  listDirIfExists,
+  mapLimit,
+  onlyExisting,
+  parseJsonl,
+  readBytes,
+} from "./files";
+import { dataDir, prefs, resolveBinary } from "./prefs";
+import {
+  assertUuid,
+  byUpdated,
+  isUuid,
+  type ExportData,
+  type ExportMessage,
+  type ExportPart,
+  type Session,
+  type SessionBackend,
+} from "./session";
+import { openInTerminal } from "./shell";
+import { isPresent } from "./util";
 
-const execFileAsync = promisify(execFile);
+// Phase 1: discover Claude Code session JSONL files
+// Phase 2: parse transcript entries and subagent files
+// Phase 3: locate session storage for precise deletion
 
-export const CLAUDE = join(homedir(), ".local/bin/claude");
-const OSASCRIPT = "/usr/bin/osascript";
+const claudeBin = () => resolveBinary("claude", prefs().claudePath);
+const claudeHome = () =>
+  dataDir(prefs().claudeConfigDir, join(homedir(), ".claude"));
+const projectsDir = () => join(claudeHome(), "projects");
 
-const CLAUDE_HOME = join(homedir(), ".claude");
-const PROJECTS_DIR = join(CLAUDE_HOME, "projects");
-const FILE_HISTORY_DIR = join(CLAUDE_HOME, "file-history");
-const SESSION_ENV_DIR = join(CLAUDE_HOME, "session-env");
-const TASKS_DIR = join(CLAUDE_HOME, "tasks");
+// Bound simultaneous open files: heavy users have thousands of sessions.
+const CONCURRENCY = 32;
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-function assertSafeId(id: string): void {
-  if (!UUID_RE.test(id)) throw new Error(`Unsafe claude session id: ${id}`);
-}
+type ContentBlock = {
+  type?: string;
+  text?: string;
+  thinking?: string;
+  name?: string;
+};
 
 type ClaudeLine = {
   type?: string;
@@ -36,258 +50,184 @@ type ClaudeLine = {
   timestamp?: string;
   aiTitle?: string;
   lastPrompt?: string;
-  message?: {
-    role?: string;
-    content?:
-      | string
-      | {
-          type?: string;
-          text?: string;
-          thinking?: string;
-          name?: string;
-        }[];
-  };
+  message?: { role?: string; content?: string | ContentBlock[] };
 };
-
-function parseLines(raw: string): ClaudeLine[] {
-  const out: ClaudeLine[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      out.push(JSON.parse(line) as ClaudeLine);
-    } catch {
-      // skip malformed lines
-    }
-  }
-  return out;
-}
-
-// Session files can be tens of MB; for the list we only need cwd (near the
-// head) and the latest ai-title (near the tail). Read bounded chunks.
-async function readChunk(
-  file: string,
-  position: number,
-  length: number,
-): Promise<string> {
-  const fh = await fsp.open(file, "r");
-  try {
-    const buf = Buffer.alloc(length);
-    const { bytesRead } = await fh.read(buf, 0, length, position);
-    return buf.subarray(0, bytesRead).toString("utf8");
-  } finally {
-    await fh.close();
-  }
-}
-
-const HEAD_BYTES = 128 * 1024;
-const TAIL_BYTES = 128 * 1024;
-
-async function listProjectDirs(): Promise<string[]> {
-  try {
-    const entries = await fsp.readdir(PROJECTS_DIR, { withFileTypes: true });
-    return entries
-      .filter((e) => e.isDirectory())
-      .map((e) => join(PROJECTS_DIR, e.name));
-  } catch {
-    return [];
-  }
-}
-
-export async function listClaudeSessions(): Promise<Session[]> {
-  const dirs = await listProjectDirs();
-  const sessions: Session[] = [];
-
-  await Promise.all(
-    dirs.map(async (dir) => {
-      let entries;
-      try {
-        entries = await fsp.readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      await Promise.all(
-        entries
-          .filter((e) => e.isFile() && e.name.endsWith(".jsonl"))
-          .map(async (e) => {
-            const file = join(dir, e.name);
-            const id = basename(e.name, ".jsonl");
-            if (!UUID_RE.test(id)) return;
-
-            const stat = await fsp.stat(file);
-            const head = parseLines(
-              await readChunk(file, 0, Math.min(HEAD_BYTES, stat.size)),
-            );
-            let tail: ClaudeLine[] = head;
-            if (stat.size > HEAD_BYTES) {
-              // drop the first partial line of the tail chunk
-              const raw = await readChunk(
-                file,
-                Math.max(0, stat.size - TAIL_BYTES),
-                TAIL_BYTES,
-              );
-              tail = parseLines(raw.slice(raw.indexOf("\n") + 1));
-            }
-
-            const cwd = head.find((l) => l.cwd)?.cwd;
-            const title =
-              [...tail].reverse().find((l) => l.type === "ai-title")?.aiTitle ??
-              [...tail].reverse().find((l) => l.type === "last-prompt")
-                ?.lastPrompt;
-            // Skip empty shells: sessions whose only "user" lines are meta /
-            // injected caveats and that never got an assistant reply.
-            const hasContent = head.some((l) => {
-              if (l.type === "assistant") return true;
-              if (l.type !== "user" || l.isMeta || l.isSidechain) return false;
-              const c = l.message?.content;
-              const texts =
-                typeof c === "string"
-                  ? [c]
-                  : (c ?? [])
-                      .filter((p) => p.type === "text" && p.text)
-                      .map((p) => p.text!);
-              return texts.some((t) => t.trim() && !/^\s*</.test(t));
-            });
-            if (!hasContent) return;
-
-            sessions.push({
-              id,
-              title: title ?? "Untitled",
-              created: stat.birthtimeMs || stat.mtimeMs,
-              updated: stat.mtimeMs,
-              projectId: "claude",
-              directory: cwd ?? homedir(),
-            });
-          }),
-      );
-    }),
-  );
-
-  sessions.sort((a, b) => b.updated - a.updated);
-  return sessions;
-}
-
-async function findSessionFile(id: string): Promise<string | null> {
-  for (const dir of await listProjectDirs()) {
-    const file = join(dir, `${id}.jsonl`);
-    try {
-      await fsp.access(file);
-      return file;
-    } catch {
-      // keep looking
-    }
-  }
-  return null;
-}
 
 // Claude injects caveats and slash-command transcripts as user messages
 // (<local-command-caveat>, <command-name>, <system-reminder>, …). Hide them.
-function isInjectedUserText(text: string): boolean {
-  return /^\s*</.test(text);
+const isInjectedUserText = (text: string): boolean => /^\s*</.test(text);
+
+const isConversation = (l: ClaudeLine): boolean =>
+  (l.type === "user" || l.type === "assistant") && !l.isMeta && !l.isSidechain;
+
+const userTexts = (l: ClaudeLine): string[] => {
+  const c = l.message?.content;
+  const texts =
+    typeof c === "string"
+      ? [c]
+      : (c ?? []).flatMap((b) => (b.type === "text" && b.text ? [b.text] : []));
+  return texts.map((t) => t.trim()).filter((t) => t && !isInjectedUserText(t));
+};
+
+const assistantParts = (l: ClaudeLine): ExportPart[] => {
+  const c = l.message?.content;
+  return (Array.isArray(c) ? c : []).flatMap((b): ExportPart[] => {
+    if (b.type === "text" && b.text?.trim())
+      return [{ type: "text", text: b.text.trim() }];
+    if (b.type === "thinking" && b.thinking?.trim())
+      return [{ type: "reasoning", text: b.thinking.trim() }];
+    if (b.type === "tool_use")
+      return [{ type: "tool", name: b.name ?? "tool" }];
+    return [];
+  });
+};
+
+const toMessage = (l: ClaudeLine): ExportMessage[] => {
+  if (!isConversation(l)) return [];
+  const parts =
+    l.type === "user"
+      ? userTexts(l).map((text): ExportPart => ({ type: "text", text }))
+      : assistantParts(l);
+  if (parts.length === 0) return [];
+  const created = l.timestamp ? Date.parse(l.timestamp) : undefined;
+  return [{ info: { role: l.type, time: { created } }, parts }];
+};
+
+// Empty shells (a `/login` or `/model` and nothing else) never get an assistant
+// reply nor a real user prompt.
+const hasContent = (lines: ClaudeLine[]): boolean =>
+  lines.some(
+    (l) =>
+      isConversation(l) && (l.type === "assistant" || userTexts(l).length > 0),
+  );
+
+const latestTitle = (lines: ClaudeLine[]): string | undefined =>
+  lines.findLast((l) => l.type === "ai-title")?.aiTitle ??
+  lines.findLast((l) => l.type === "last-prompt")?.lastPrompt;
+
+// Session files can be tens of MB; for the list we only need cwd (near the
+// head) and the latest title (near the tail). Read bounded chunks of each end
+// and judge emptiness on both — a large pasted image can push the first real
+// exchange well past the head chunk.
+const CHUNK_BYTES = 128 * 1024;
+
+const readChunk = async (
+  file: string,
+  position: number,
+): Promise<ClaudeLine[]> =>
+  parseJsonl<ClaudeLine>(
+    (await readBytes(file, position, CHUNK_BYTES)).toString("utf8"),
+  );
+
+async function readSessionSummary(file: string): Promise<Session | null> {
+  const id = basename(file, ".jsonl");
+  const stat = await fsp.stat(file);
+  const head = await readChunk(file, 0);
+  // The tail chunk starts mid-line; parseJsonl drops that partial first line.
+  const tail =
+    stat.size > CHUNK_BYTES
+      ? await readChunk(file, stat.size - CHUNK_BYTES)
+      : [];
+  const lines = [...head, ...tail];
+  if (!hasContent(lines)) return null;
+  const lastPrompt = lines.findLast(
+    (l) => l.type === "last-prompt",
+  )?.lastPrompt;
+  return {
+    id,
+    title: latestTitle(lines) ?? "Untitled",
+    updated: stat.mtimeMs,
+    directory: head.find((l) => l.cwd)?.cwd ?? homedir(),
+    keywords: lastPrompt ? [lastPrompt] : [],
+  };
+}
+
+const listProjectDirs = async (): Promise<string[]> =>
+  (await listDirIfExists(projectsDir()))
+    .filter((e) => e.isDirectory())
+    .map((e) => join(projectsDir(), e.name));
+
+// projects/<encoded-cwd>/<uuid>.jsonl — anything else (orphaned copies,
+// sessions-index.json, subagent dirs) is not a resumable session.
+const listSessionFiles = async (dir: string): Promise<string[]> =>
+  (await listDirIfExists(dir))
+    .filter((e) => e.isFile() && e.name.endsWith(".jsonl"))
+    .map((e) => join(dir, e.name))
+    .filter((f) => isUuid(basename(f, ".jsonl")));
+
+export async function listClaudeSessions(): Promise<Session[]> {
+  const files = (
+    await Promise.all((await listProjectDirs()).map(listSessionFiles))
+  ).flat();
+  // A file vanishing or being unreadable mid-scan drops that session only.
+  const sessions = await mapLimit(files, CONCURRENCY, (f) =>
+    readSessionSummary(f).catch(() => null),
+  );
+  return byUpdated(sessions.filter(isPresent));
+}
+
+async function findSessionFile(id: string): Promise<string | null> {
+  const candidates = (await listProjectDirs()).map((d) =>
+    join(d, `${id}.jsonl`),
+  );
+  const found = await Promise.all(
+    candidates.map((f) =>
+      fsp.access(f).then(
+        () => f,
+        () => null,
+      ),
+    ),
+  );
+  return found.find(isPresent) ?? null;
 }
 
 export async function exportClaudeSession(id: string): Promise<ExportData> {
-  assertSafeId(id);
+  assertUuid(id);
   const file = await findSessionFile(id);
   if (!file) throw new Error(`Session file for ${id} not found`);
 
-  const lines = parseLines(await fsp.readFile(file, "utf8"));
-  const info: ExportData["info"] = {};
-  const messages: ExportMessage[] = [];
-
-  for (const l of lines) {
-    if (l.type === "ai-title" && l.aiTitle) info.title = l.aiTitle;
-    if (l.cwd && !info.directory) info.directory = l.cwd;
-
-    if (l.type !== "user" && l.type !== "assistant") continue;
-    if (l.isMeta || l.isSidechain) continue;
-    const created = l.timestamp ? Date.parse(l.timestamp) : undefined;
-    const content = l.message?.content;
-    const parts: ExportPart[] = [];
-
-    if (l.type === "user") {
-      const texts: string[] = [];
-      if (typeof content === "string") texts.push(content);
-      else
-        for (const c of content ?? [])
-          if (c.type === "text" && c.text?.trim()) texts.push(c.text);
-      for (const t of texts)
-        if (t.trim() && !isInjectedUserText(t))
-          parts.push({ type: "text", text: t.trim() });
-    } else {
-      for (const c of Array.isArray(content) ? content : []) {
-        if (c.type === "text" && c.text?.trim())
-          parts.push({ type: "text", text: c.text.trim() });
-        else if (c.type === "thinking" && c.thinking?.trim())
-          parts.push({ type: "reasoning", text: c.thinking.trim() });
-        else if (c.type === "tool_use")
-          parts.push({ type: "tool", name: c.name ?? "tool" });
-      }
-    }
-
-    if (parts.length)
-      messages.push({ info: { role: l.type, time: { created } }, parts });
-  }
-
-  const times = lines.map((l) => l.timestamp).filter(Boolean) as string[];
-  if (times.length)
-    info.time = {
-      created: Date.parse(times[0]),
-      updated: Date.parse(times[times.length - 1]),
-    };
-  return { info, messages };
+  const lines = parseJsonl<ClaudeLine>(await fsp.readFile(file, "utf8"));
+  const times = lines.flatMap((l) =>
+    l.timestamp ? [Date.parse(l.timestamp)] : [],
+  );
+  return {
+    info: {
+      title: lines.findLast((l) => l.type === "ai-title")?.aiTitle,
+      directory: lines.find((l) => l.cwd)?.cwd,
+      time: times.length
+        ? { created: times[0], updated: times.at(-1) }
+        : undefined,
+    },
+    messages: lines.flatMap(toMessage),
+  };
 }
 
-// Precisely remove every local trace of a Claude Code session:
+// Move every local trace of a Claude Code session to the Trash:
 //   1. projects/<enc>/<id>.jsonl        — the conversation
 //   2. projects/<enc>/<id>/             — subagent transcripts
 //   3. file-history/<id>/               — file snapshots
 //   4. session-env/<id>/                — session environment
 //   5. tasks/session-<id[:8]>/          — task state
+// Already-missing paths are skipped; real failures propagate so the UI never
+// reports a deletion that didn't happen.
 export async function deleteClaudeSession(id: string): Promise<void> {
-  assertSafeId(id);
+  assertUuid(id);
   const file = await findSessionFile(id);
-  if (file) {
-    await fsp.unlink(file).catch(() => {});
-    await fsp
-      .rm(file.slice(0, -".jsonl".length), { recursive: true, force: true })
-      .catch(() => {});
-  }
-  await fsp.rm(join(FILE_HISTORY_DIR, id), { recursive: true, force: true });
-  await fsp.rm(join(SESSION_ENV_DIR, id), { recursive: true, force: true });
-  await fsp.rm(join(TASKS_DIR, `session-${id.slice(0, 8)}`), {
-    recursive: true,
-    force: true,
-  });
-}
-
-export function claudeResumeCommand(_dir: string, id: string): string {
-  return `claude --resume ${id}`;
-}
-
-async function claudeResumeInGhostty(
-  _app: string,
-  dir: string,
-  id: string,
-): Promise<void> {
-  const command = `${CLAUDE} --resume ${id}`;
-  const script = `on run argv
-  set d to item 1 of argv
-  set c to item 2 of argv
-  tell application "Ghostty"
-    set cfg to new surface configuration
-    set initial working directory of cfg to d
-    set command of cfg to c
-    set win to new window with configuration cfg
-    activate window win
-  end tell
-end run`;
-  await execFileAsync(OSASCRIPT, ["-e", script, dir, command]);
+  const home = claudeHome();
+  const paths = await onlyExisting([
+    ...(file ? [file, file.slice(0, -".jsonl".length)] : []),
+    join(home, "file-history", id),
+    join(home, "session-env", id),
+    join(home, "tasks", `session-${id.slice(0, 8)}`),
+  ]);
+  if (paths.length) await trash(paths);
 }
 
 export const claudeBackend: SessionBackend = {
   exportSession: exportClaudeSession,
   readSessionDiff: async () => [], // claude records no per-session diff files
   deleteSession: deleteClaudeSession,
-  resumeCommand: claudeResumeCommand,
-  resumeInGhostty: claudeResumeInGhostty,
+  resumeCommand: (_dir, id) => `claude --resume ${id}`,
+  resumeInTerminal: async (dir, id) =>
+    openInTerminal(dir, await claudeBin(), ["--resume", id]),
 };
